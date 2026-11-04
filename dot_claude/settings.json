@@ -1,5 +1,11 @@
 {
   "cleanupPeriodDays": 7,
+  "enableArtifact": false,
+  "skillOverrides": {
+    "artifact-design": "off",
+    "artifact-diagramming": "off",
+    "artifact-capabilities": "off"
+  },
   "attribution": {
     "commit": "",
     "pr": ""
