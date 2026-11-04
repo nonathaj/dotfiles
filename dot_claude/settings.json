@@ -4,7 +4,9 @@
   "skillOverrides": {
     "artifact-design": "off",
     "artifact-diagramming": "off",
-    "artifact-capabilities": "off"
+    "artifact-capabilities": "off",
+    "claude-in-chrome": "off",
+    "anthropic-skills:chrome-browser": "off"
   },
   "attribution": {
     "commit": "",
@@ -25,6 +27,9 @@
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
   },
   "permissions": {
-    "defaultMode": "auto"
+    "defaultMode": "auto",
+    "deny": [
+      "mcp__claude-in-chrome"
+    ]
   }
 }
