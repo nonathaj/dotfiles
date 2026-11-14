@@ -2,7 +2,8 @@
 // Rich statusline for Claude Code
 // When CWD == PRJ: 2 lines (project+git, session info)
 // When CWD != PRJ: 3 lines (cwd+git, project+git, session info)
-// A 'Limits:' line is appended when a ccburn summary is cached.
+// A 'Limits:' line shows every plan limit — 5-hour, weekly, and per-model
+// buckets like Fable — when any are known.
 //
 // PERFORMANCE NOTE (Windows): every process spawn here is scanned by the
 // endpoint-security stack (Defender / SentinelOne / Sysmon), so spawns — not
@@ -16,9 +17,11 @@
 //     directory, so sessions sharing a repo share it (the bash version used one
 //     cache slot for all sessions, which thrashed and re-ran git every render).
 //   * The remote URL rarely changes, so it is cached for 10 minutes.
-//   * ccburn is slow (10–30s per run on a loaded machine), so it runs at most
-//     once a minute machine-wide, in a detached background process with a real
-//     timeout that kills its whole process tree. The render only reads its cache.
+//   * Plan limits come from the same /api/oauth/usage endpoint /usage reads,
+//     fetched at most once a minute machine-wide by a detached background
+//     process. The render only reads its cache. (The status line JSON's own
+//     `rate_limits` carries only five_hour/seven_day — no per-model buckets
+//     such as Fable — so it is just the fallback when the fetch can't run.)
 
 'use strict';
 
@@ -28,19 +31,30 @@ const path = require('path');
 const { execFileSync, spawn } = require('child_process');
 
 const TMP = os.tmpdir();   // same directory Git Bash mounts as /tmp
-const CCBURN_CACHE = path.join(TMP, 'claude-statusline-ccburn.json');
-const CCBURN_INTERVAL_S = 60;
-const CCBURN_TIMEOUT_MS = 60_000;
+const USAGE_CACHE = path.join(TMP, 'claude-statusline-usage.json');
+const USAGE_INTERVAL_S = 60;
+const USAGE_MAX_AGE_S = 600;       // older than this, fall back to the status line JSON's rate_limits
+const USAGE_TIMEOUT_MS = 15_000;
+const MISS_SHOWN_S = 600;        // how long a prompt-cache miss stays on the line
+const MISS_LABELS = {
+    messages_rewritten: 'rewritten',
+    system_prompt_changed: 'system prompt',
+    cache_scope_or_ttl_changed: 'ttl',
+    thinking_mode_changed: 'thinking',
+    thinking_display_changed: 'thinking',
+    extra_body_changed: 'request',
+    defer_loading_changed: 'tools',
+    likely_server_side: 'server',
+    unknown: 'unknown',
+};
 const GIT_STATUS_MAX_AGE_S = 30;   // ≥ refreshInterval, so idle sessions re-render from cache
 const GIT_REMOTE_MAX_AGE_S = 600;
 const GIT_TIMEOUT_MS = 5000;
 
-// Models with a native 1M window compact a little before it fills (documented as "about 967K").
-const DEFAULT_1M_COMPACT_AT = 967_000;
 const ARGV_CACHE_MAX_AGE_S = 7 * 86400;
 
-if (process.argv[2] === '--ccburn-refresh') {
-    ccburnRefresh(process.argv[3], process.argv[4]);
+if (process.argv[2] === '--usage-refresh') {
+    usageRefresh();
 } else if (process.argv[2] === '--argv-refresh') {
     argvRefresh(process.argv[3], process.argv[4]);
 } else {
@@ -57,8 +71,7 @@ function render() {
     try { j = JSON.parse(input); } catch {}
     const NOW = Math.floor(Date.now() / 1000);   // one clock read, reused by every freshness check
 
-    maybeRefreshCcburn(input, NOW);
-
+    maybeRefreshUsage(NOW);
     // ── Colors ──
     const RESET = '\x1b[0m', BOLD = '\x1b[1m', DIM = '\x1b[2m';
     const RED = '\x1b[31m', GREEN = '\x1b[32m', YELLOW = '\x1b[33m', BLUE = '\x1b[34m';
@@ -171,10 +184,11 @@ function render() {
     SESSION_LINE += ` ${DIM}│${RESET} ${YELLOW}${COST_FMT}${RESET} ${DIM}↑${fmtTokens(TOTAL_IN)} ↓${fmtTokens(TOTAL_OUT)}${RESET}`;
     SESSION_LINE += ` ${DIM}│${RESET} ${DIM}${DURATION_FMT}${RESET}`;
 
-    // ── Prompt cache: TTL countdown, expiry clock time, hit ratio, misses ──
+    // ── Prompt cache: ⚡ time left │ ❄ cold +tokens the next turn re-writes ──
+    // plus, for MISS_SHOWN_S after an unexpected miss, ✗ its cause.
     // Compared against NOW rather than trusting `warm`, since `warm` is only as fresh
     // as the last event. Claude Code also re-renders when expires_at is reached, and
-    // refreshInterval in settings.json keeps the countdown ticking while idle.
+    // statusLine.refreshInterval in settings.json keeps the countdown ticking while idle.
     if (pc.caching_observed) {
         const expires = num(pc.expires_at);
         const left = expires - NOW;
@@ -182,37 +196,37 @@ function render() {
         if (expires > 0 && left > 0) {
             const ttlSecs = pc.ttl === '1h' ? 3600 : 300;
             const color = left * 5 < ttlSecs ? YELLOW : GREEN;
-            const leftFmt = left >= 60 ? `${Math.trunc((left + 59) / 60)}m` : `${left}s`;
-            seg = `${color}⚡cache ${leftFmt}${RESET} ${DIM}→ ${clock(expires)}${RESET}`;
+            seg = `${color}⚡ ${left >= 60 ? `${Math.ceil(left / 60)}m` : '<1m'}${RESET}`;
         } else {
-            seg = `${DIM}❄ cache cold${RESET}`;
+            seg = `${DIM}❄ cold${RESET}`;
             const recache = num(pc.recache_tokens_if_cold);
             if (recache > 0) seg += ` ${YELLOW}+${fmtTokens(recache)}${RESET}`;
         }
-        const hit = roundAway(num(pc.hit_ratio, -0.01) * 100);
-        if (hit >= 0) seg += ` ${DIM}hit ${hit}%${RESET}`;
-        const misses = num(pc.misses);
-        if (misses > 0) seg += ` ${RED}✗${misses}${RESET}`;
+        const miss = recentMiss(pc, NOW);
+        if (miss) seg += ` ${RED}✗ ${miss}${RESET}`;
         SESSION_LINE += ` ${DIM}│${RESET} ${seg}`;
     }
 
-    // ── ccburn usage line — only READS the cache the background refresh writes ──
-    let CCBURN_LINE = '';
-    try {
-        const cb = JSON.parse(fs.readFileSync(CCBURN_CACHE, 'utf8'));
-        const icon = s => ({ behind_pace: '🧊', on_pace: '🔥', ahead_of_pace: '🚨' })[s] ?? '·';
-        CCBURN_LINE = Object.entries(cb.limits)
-            .filter(([, v]) => !(Date.parse(v.resets_at ?? '') <= Date.now()))   // window reset since ccburn ran: its numbers are void
-            .map(([key, v]) => `${icon(v.status)} ${key === 'session' ? '5hr' : key} ${roundAway(v.utilization * 100)}% ${DIM}(${fmtReset(v)})${RESET}`)
-            .join(` ${DIM}│${RESET} `);
-    } catch {}
+    // ── Plan limits line: 5hr, weekly and per-model buckets (e.g. Fable) ──
+    // 🧊 under pace, 🔥 on pace, 🚨 over pace — pace being the share of
+    // the window already elapsed (±5% counts as on pace).
+    const icon = l => {
+        if (!l.windowHours) return '·';
+        const pace = 1 - (l.resetsAt - Date.now()) / (l.windowHours * 3_600_000);
+        const diff = l.percent / 100 - pace;
+        return Math.abs(diff) < 0.05 ? '🔥' : diff > 0 ? '🚨' : '🧊';
+    };
+    const LIMITS_LINE = planLimits(j, NOW)
+        .filter(l => !(l.resetsAt <= Date.now()))   // window reset since the fetch: its numbers are void
+        .map(l => `${icon(l)} ${l.label} ${roundAway(l.percent)}% ${DIM}(${fmtReset(l.resetsAt)})${RESET}`)
+        .join(` ${DIM}│${RESET} `);
 
     // ── Output ──
     let out = CWD_LINE
         ? `${DIM}cwd:${RESET} ${CWD_LINE}\n${DIM}prj:${RESET} ${PRJ_LINE}\n`
         : `${PRJ_LINE}\n`;
     out += `${SESSION_LINE}\n`;
-    if (CCBURN_LINE) out += `${DIM}Limits:${RESET} ${CCBURN_LINE}\n`;
+    if (LIMITS_LINE) out += `${DIM}Limits:${RESET} ${LIMITS_LINE}\n`;
     process.stdout.write(out);
 }
 
@@ -235,39 +249,115 @@ function fmtTokens(n) {
     return `${n}`;
 }
 
-function clock(epochSecs) {
-    const d = new Date(epochSecs * 1000);
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+// The last prompt-cache miss as "<cause> <age>" (e.g. "rewritten 3m ago") while
+// it's under MISS_SHOWN_S old, else ''. Misses from the TTL running out are
+// skipped: the ❄ cold state already said that was coming.
+function recentMiss(pc, NOW) {
+    const at = num(pc.last_miss_at);
+    const age = NOW - at;
+    if (!at || age < 0 || age >= MISS_SHOWN_S) return '';
+    const causes = (pc.last_miss_cause?.causes ?? []).filter(c => !/^ttl_expired/.test(c));
+    if (!causes.length && pc.last_miss_cause?.causes?.length) return '';   // only TTL expiry
+    const labels = [...new Set(causes.map(c => MISS_LABELS[c] ?? c.replace(/_changed$/, '').replace(/_/g, ' ')))];
+    const cause = labels.length ? labels[0] + (labels.length > 1 ? ` +${labels.length - 1}` : '') : 'miss';
+    return `${cause} ${age < 60 ? 'just now' : `${Math.floor(age / 60)}m ago`}`;
 }
 
-// Time until a ccburn limit resets. Derived from the absolute `resets_at` when
-// present, so the countdown stays right even when the cache is minutes old;
-// the relative fields (as of the ccburn run) are the fallback.
-function fmtReset(v) {
-    const untilMs = Date.parse(v.resets_at ?? '') - Date.now();
-    if (v.resets_in_minutes != null) {
-        const m = Number.isFinite(untilMs) ? Math.floor(untilMs / 60_000) : v.resets_in_minutes;
-        if (m > 0) return m >= 60 ? `${Math.floor(m / 60)}h${Math.trunc(m) % 60}m` : `${m}m`;
-    }
-    if (v.resets_in_hours != null) {
-        const h = Number.isFinite(untilMs) ? untilMs / 3_600_000 : v.resets_in_hours;
-        if (h > 0) return h >= 24 ? `${Math.floor(h / 24)}d${Math.floor(h - Math.floor(h / 24) * 24)}h` : `${Math.floor(h)}h`;
-    }
-    return '';
+// Time until a limit resets (epoch ms): 2d19h, 3h12m, 45m.
+function fmtReset(resetsAt) {
+    const m = Math.floor((resetsAt - Date.now()) / 60_000);
+    if (!(m > 0)) return '';
+    if (m >= 24 * 60) return `${Math.floor(m / 1440)}d${Math.floor(m / 60) % 24}h`;
+    return m >= 60 ? `${Math.floor(m / 60)}h${m % 60}m` : `${m}m`;
 }
 
-// ── Auto-compact threshold ──
-// The status line JSON doesn't say where auto-compact fires, so this resolves it
+// ── Plan limits ──
+// [{ label, percent (0–100), resetsAt (epoch ms, NaN if unknown), windowHours (0 if unknown) }]
+// From the usage-endpoint cache when it's fresh, since only it has per-model
+// buckets like Fable; otherwise from the status line JSON's own rate_limits.
+function planLimits(j, NOW) {
+    let u = null;
+    try {
+        const c = JSON.parse(fs.readFileSync(USAGE_CACHE, 'utf8'));
+        if (NOW - num(c.fetched_at) <= USAGE_MAX_AGE_S) u = c.usage;
+    } catch {}
+    if (u) {
+        const out = Array.isArray(u.limits)
+            ? u.limits.filter(l => l && typeof l.percent === 'number').map(limitFromBucket)
+            : [];
+        if (out.length) return out;
+        // An endpoint without the `limits` list: its top-level windows, as /usage reads them.
+        return [['5hr', u.five_hour, 5], ['weekly', u.seven_day, 168]]
+            .filter(([, w]) => w && typeof w.utilization === 'number')
+            .map(([label, w, windowHours]) => ({ label, percent: w.utilization, resetsAt: Date.parse(w.resets_at ?? ''), windowHours }));
+    }
+    const rl = j.rate_limits ?? {};
+    return [['5hr', rl.five_hour, 5], ['weekly', rl.seven_day, 168]]
+        .filter(([, w]) => w && typeof w.used_percentage === 'number')
+        .map(([label, w, windowHours]) => ({ label, percent: w.used_percentage, resetsAt: num(w.resets_at, NaN) * 1000, windowHours }));
+}
+
+// One entry of the usage endpoint's `limits` list, e.g.
+// { kind: 'weekly_scoped', group: 'weekly', percent: 27, resets_at: '…', scope: { model: { display_name: 'Fable' } } }
+function limitFromBucket(l) {
+    const tag = `${l.group ?? ''} ${l.kind ?? ''}`.toLowerCase();
+    const windowHours = /weekly|seven_day/.test(tag) ? 168 : /session|five_hour|5h/.test(tag) ? 5 : 0;
+    const surface = l.scope?.surface;
+    const scoped = l.scope?.model?.display_name ?? (typeof surface === 'string' ? surface : surface?.display_name);
+    const label = scoped
+        ?? (windowHours === 168 ? 'weekly' : windowHours === 5 ? '5hr' : String(l.group ?? l.kind ?? 'limit'));
+    return { label, percent: l.percent, resetsAt: Date.parse(l.resets_at ?? ''), windowHours };
+}
+
+// Fetch the plan's usage with Claude Code's own OAuth token (it keeps the
+// token refreshed in .credentials.json) and cache it. On any failure the old
+// cache stays, and the render falls back once it ages past USAGE_MAX_AGE_S.
+function maybeRefreshUsage(NOW) {
+    const mark = USAGE_CACHE + '.mark';
+    try { if (NOW - Math.floor(fs.statSync(mark).mtimeMs / 1000) < USAGE_INTERVAL_S) return; } catch {}
+    try {
+        fs.writeFileSync(mark, '');
+        spawn(process.execPath, [__filename, '--usage-refresh'], {
+            detached: true, stdio: 'ignore', windowsHide: true,
+        }).unref();
+    } catch {}
+}
+
+async function usageRefresh() {
+    try {
+        const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+        const creds = JSON.parse(fs.readFileSync(path.join(configDir, '.credentials.json'), 'utf8'));
+        const token = creds.claudeAiOauth?.accessToken;
+        if (!token) return;
+        const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
+            headers: { Authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20', 'User-Agent': 'claude-statusline' },
+            signal: AbortSignal.timeout(USAGE_TIMEOUT_MS),
+        });
+        if (!res.ok) return;
+        const usage = await res.json();
+        if (!usage || typeof usage !== 'object' || !('limits' in usage || 'seven_day' in usage)) return;
+        const tmp = `${USAGE_CACHE}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify({ fetched_at: Math.floor(Date.now() / 1000), usage }));
+        fs.renameSync(tmp, USAGE_CACHE);
+    } catch {}
+}
+
+// ── Auto-compact window ──
+// The status line JSON doesn't carry the auto-compact window, so this resolves it
 // the way Claude Code does: CLAUDE_CODE_AUTO_COMPACT_WINDOW > the --autocompact
 // launch flag > settings files (managed > project local > project > user; within
-// one file a modelSettings window beats the top-level one) > the model's default.
+// one file a modelSettings window beats the top-level one) > the full context
+// window. Compaction itself fires a fixed ~33K buffer before the window (/context
+// shows it), which is where the documented "about 967K" default on 1M comes from.
+// Settings are read as they are now, but a running session keeps the window it
+// started with, so a session older than a settings edit can run past this.
 // Returns tokens, capped at the context window, or 0 when auto-compact is off.
 function compactThreshold(j, ctxSize) {
     if (/^(1|true|yes)$/i.test(process.env.DISABLE_COMPACT ?? '')) return 0;
     const files = settingsFiles(j.workspace?.project_dir);
     if (files.map(s => s.autoCompactEnabled).find(v => typeof v === 'boolean') === false) return 0;
 
-    const dflt = ctxSize >= 1_000_000 ? DEFAULT_1M_COMPACT_AT : ctxSize;
+    const dflt = ctxSize;
     const resolve = () => {
         const env = parseWindow(process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, false);
         if (env) return env;
@@ -423,64 +513,4 @@ function gatherGit(dir, NOW) {
     }
     try { fs.writeFileSync(cacheFile, JSON.stringify(c)); } catch {}
     return data;
-}
-
-// ── ccburn (optional) ──
-// ccburn keeps a local SQLite DB warm from the statusline JSON (`collect`) and
-// produces a usage summary (`--once --json`). Both are slow, so a detached
-// background process does them at most once per CCBURN_INTERVAL_S machine-wide
-// (the mark is stamped on LAUNCH, so a slow or hung run can't retry-storm).
-function maybeRefreshCcburn(input, NOW) {
-    const mark = CCBURN_CACHE + '.mark';
-    try { if (NOW - Math.floor(fs.statSync(mark).mtimeMs / 1000) < CCBURN_INTERVAL_S) return; } catch {}
-    const exe = findOnPath('ccburn');
-    if (!exe) return;
-    try {
-        fs.writeFileSync(mark, '');
-        const inputFile = path.join(TMP, `claude-statusline-ccburn-input-${process.pid}.json`);
-        fs.writeFileSync(inputFile, input);
-        spawn(process.execPath, [__filename, '--ccburn-refresh', exe, inputFile], {
-            detached: true, stdio: 'ignore', windowsHide: true,
-        }).unref();
-    } catch {}
-}
-
-async function ccburnRefresh(exe, inputFile) {
-    let input = '';
-    try { input = fs.readFileSync(inputFile); fs.unlinkSync(inputFile); } catch {}
-    await run(exe, ['collect'], input);
-    const json = await run(exe, ['--once', '--json'], null);
-    try {
-        JSON.parse(json);   // only replace the cache with a complete, valid summary
-        const tmp = `${CCBURN_CACHE}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, json);
-        fs.renameSync(tmp, CCBURN_CACHE);
-    } catch {}
-}
-
-// Run a command with a timeout that kills its whole process tree (a plain
-// kill only reaches the direct child, which leaks a launcher's children).
-function run(exe, args, input) {
-    return new Promise(resolve => {
-        const child = spawn(exe, args, { windowsHide: true, stdio: [input == null ? 'ignore' : 'pipe', 'pipe', 'ignore'] });
-        let out = '';
-        child.stdout.on('data', d => { out += d; });
-        const timer = setTimeout(() => {
-            try { execFileSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore', windowsHide: true }); } catch {}
-        }, CCBURN_TIMEOUT_MS);
-        child.on('error', () => { clearTimeout(timer); resolve(''); });
-        child.on('close', code => { clearTimeout(timer); resolve(code === 0 ? out : ''); });
-        if (input != null) child.stdin.end(input);
-    });
-}
-
-function findOnPath(name) {
-    const exts = process.platform === 'win32' ? ['.exe', ''] : [''];
-    for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-        for (const ext of exts) {
-            const p = path.join(dir, name + ext);
-            try { if (fs.statSync(p).isFile()) return p; } catch {}
-        }
-    }
-    return null;
 }

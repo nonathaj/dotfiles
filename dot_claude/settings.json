@@ -15,7 +15,8 @@
   "statusLine": {
     "type": "command",
     "command": "node ~/.claude/statusline.cjs",
-    "padding": 1
+    "padding": 1,
+    "refreshInterval": 30
   },
   "enabledPlugins": {
     "rust-analyzer-lsp@claude-plugins-official": true
