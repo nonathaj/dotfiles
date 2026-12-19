@@ -1,0 +1,51 @@
+{{- /* chezmoi:modify-template */ -}}
+{{- /*
+  Claude Code rewrites ~/.claude/settings.json itself (/effort saves to
+  modelSettings, plugin installers add enabledPlugins and marketplaces,
+  machine-local hooks live here). So chezmoi owns only the keys below and
+  merges them into whatever is on disk; every other key stays local.
+
+  Keep out of here on purpose:
+  - effortLevel / modelSettings: tweaked on the fly with /effort.
+  - hooks, extraKnownMarketplaces, machine-specific plugins: local only.
+
+  A key dropped from this list is no longer managed, not deleted from disk.
+*/ -}}
+{{- $s := dict -}}
+{{- if .chezmoi.stdin -}}
+{{-   $s = fromJson .chezmoi.stdin -}}
+{{- end -}}
+
+{{- $s = setValueAtPath "cleanupPeriodDays" 7 $s -}}
+{{- $s = setValueAtPath "autoCompactWindow" 500000 $s -}}
+{{- $s = setValueAtPath "autoCompactEnabled" true $s -}}
+{{- $s = setValueAtPath "promptSuggestionEnabled" false $s -}}
+{{- $s = setValueAtPath "remoteControlAtStartup" false $s -}}
+{{- $s = setValueAtPath "skipDangerousModePermissionPrompt" true $s -}}
+{{- $s = setValueAtPath "enableArtifact" false $s -}}
+{{- $s = setValueAtPath "attribution" (dict "commit" "" "pr" "") $s -}}
+{{- $s = setValueAtPath "statusLine" (dict "type" "command" "command" "node ~/.claude/statusline.cjs" "padding" 1 "refreshInterval" 30) $s -}}
+{{- $s = setValueAtPath "permissions.deny" (list "mcp__claude-in-chrome") $s -}}
+
+{{- range $k, $v := dict
+      "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG" "1"
+      "CLAUDE_CODE_DISABLE_AUTO_MEMORY" "1"
+      "CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP" "1"
+      "VITEST_MAX_WORKERS" "6" -}}
+{{-   $s = setValueAtPath (list "env" $k) $v $s -}}
+{{- end -}}
+
+{{- range $k := list
+      "artifact-design" "artifact-diagramming" "artifact-capabilities"
+      "claude-in-chrome" "anthropic-skills:chrome-browser" -}}
+{{-   $s = setValueAtPath (list "skillOverrides" $k) "off" $s -}}
+{{- end -}}
+
+{{- range $k := list
+      "rust-analyzer-lsp@claude-plugins-official"
+      "typescript-lsp@claude-plugins-official"
+      "skill-creator@claude-plugins-official" -}}
+{{-   $s = setValueAtPath (list "enabledPlugins" $k) true $s -}}
+{{- end -}}
+
+{{- toPrettyJson $s }}
