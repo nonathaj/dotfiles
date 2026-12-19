@@ -25,6 +25,7 @@
   "skipDangerousModePermissionPrompt": true,
   "autoCompactWindow": 500000,
   "env": {
+    "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
   },
   "permissions": {
